@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import CameraModal from "./CameraModal";
 import {
   AlertCircle,
+  Camera,
   CheckCircle2,
   FileImage,
   Loader2,
@@ -11,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { SAMPLE_LABELS, generateSampleLabelFile } from "../utils/sampleLabels";
+
 
 const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const ACCEPTED_EXT_REGEX = /\.(jpe?g|png|webp)$/i;
@@ -46,7 +49,7 @@ function formatBytes(bytes) {
 
 /**
  * Multi-image drag-and-drop packaging label uploader (up to 3 sides: front, back, side)
- * with category selector, live preview gallery, sample label generator, and loading state.
+ * with live webcam/camera capture, category selector, preview gallery, and sample labels.
  */
 export default function ScannerUpload({
   onScanSubmit,
@@ -64,6 +67,7 @@ export default function ScannerUpload({
   const [localError, setLocalError] = useState("");
   const [activeSampleId, setActiveSampleId] = useState(null);
   const [loadingSampleId, setLoadingSampleId] = useState(null);
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
 
   // Keep ref in sync so unmount cleanup revokes all active object URLs.
   useEffect(() => {
@@ -360,9 +364,24 @@ export default function ScannerUpload({
                     Upload front &amp; back sides together (JPG, PNG, or WebP, max 15 MB each).
                     All extracted fields are merged automatically.
                   </p>
-                  <span className="mt-5 inline-flex items-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-xs transition hover:border-indigo-400 hover:text-indigo-600">
-                    Browse Files
-                  </span>
+
+                  <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                    <span className="inline-flex items-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-xs transition hover:border-indigo-400 hover:text-indigo-600">
+                      Browse Files
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!isScanning) setIsCameraOpen(true);
+                      }}
+                      className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-semibold text-indigo-700 shadow-xs transition hover:border-indigo-400 hover:bg-indigo-100"
+                    >
+                      <Camera className="h-4 w-4" aria-hidden="true" />
+                      <span>Use Camera</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
@@ -441,15 +460,27 @@ export default function ScannerUpload({
                     ))}
 
                     {canAddMore && (
-                      <button
-                        type="button"
-                        onClick={() => inputRef.current?.click()}
-                        disabled={isScanning}
-                        className="flex h-16 w-20 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border-2 border-dashed border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-400 hover:bg-indigo-50/40 hover:text-indigo-600 disabled:opacity-50"
-                      >
-                        <Plus className="h-4 w-4" />
-                        <span>Add Side</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => inputRef.current?.click()}
+                          disabled={isScanning}
+                          className="flex h-16 w-20 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border-2 border-dashed border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-400 hover:bg-indigo-50/40 hover:text-indigo-600 disabled:opacity-50"
+                        >
+                          <Plus className="h-4 w-4" />
+                          <span>Add Side</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setIsCameraOpen(true)}
+                          disabled={isScanning}
+                          className="flex h-16 w-20 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border-2 border-dashed border-indigo-300 bg-indigo-50/40 text-[11px] font-semibold text-indigo-700 transition hover:border-indigo-500 hover:bg-indigo-50 disabled:opacity-50"
+                        >
+                          <Camera className="h-4 w-4" />
+                          <span>Camera</span>
+                        </button>
+                      </>
                     )}
                   </div>
 
@@ -639,6 +670,13 @@ export default function ScannerUpload({
           </div>
         </form>
       </div>
+
+      {/* Live Webcam / Mobile Camera Modal */}
+      <CameraModal
+        isOpen={isCameraOpen}
+        onClose={() => setIsCameraOpen(false)}
+        onCapture={(capturedFile) => validateAndAppendFiles([capturedFile])}
+      />
     </div>
   );
 }
