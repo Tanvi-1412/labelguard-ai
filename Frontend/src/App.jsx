@@ -16,7 +16,7 @@ import { fetchHistory, fetchReportById, scanLabel } from "./services/api";
 
 /**
  * Root application component for LabelGuard AI (SIH26034).
- * Coordinates navigation tabs, live scan flow, MongoDB history fetching,
+ * Coordinates navigation tabs, multi-image live scan flow, MongoDB history fetching,
  * active compliance report inspection, and global error/toast feedback.
  */
 export default function App() {
@@ -27,13 +27,14 @@ export default function App() {
 
   const [activeReport, setActiveReport] = useState(null);
   const [activePreviewUrl, setActivePreviewUrl] = useState("");
+  const [activePreviewUrls, setActivePreviewUrls] = useState([]);
   const [isScanning, setIsScanning] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [errorBanner, setErrorBanner] = useState(null); // { message, isNetworkError }
   const [toast, setToast] = useState(null); // { type: "success" | "error", message }
 
-  // Preserves uploaded label previews by ScanReport _id for the current browser session.
+  // Preserves uploaded label previews (arrays) by ScanReport _id for the current browser session.
   const previewCacheRef = useRef(new Map());
   const toastTimerRef = useRef(null);
 
@@ -105,24 +106,38 @@ export default function App() {
     };
   }, []);
 
-  // Handle POST /api/scan upload submission
+  // Handle POST /api/scan upload submission (supports 1–3 images)
   const handleScanSubmit = useCallback(
-    async ({ file, category, previewUrl }) => {
+    async ({ files, file, category, previewUrls, previewUrl }) => {
       setIsScanning(true);
       setErrorBanner(null);
 
+      const filesToSend = files?.length ? files : file ? [file] : [];
+      const localPreviews = previewUrls?.length
+        ? previewUrls
+        : previewUrl
+          ? [previewUrl]
+          : [];
+
       try {
-        const savedReport = await scanLabel(file, category);
+        const savedReport = await scanLabel(filesToSend, category);
         setBackendStatus("online");
 
-        // Prefer persisted Cloudinary URL when available, keeping local preview for instant display
-        const resolvedPreview = savedReport?.imageUrl || previewUrl || "";
-        if (resolvedPreview && savedReport?._id) {
-          previewCacheRef.current.set(savedReport._id, resolvedPreview);
+        // Prefer persisted Cloudinary URLs when available, keeping local previews for instant display
+        const persistedUrls = savedReport?.imageUrls?.length
+          ? savedReport.imageUrls
+          : savedReport?.imageUrl
+            ? [savedReport.imageUrl]
+            : [];
+
+        const resolvedUrls = persistedUrls.length > 0 ? persistedUrls : localPreviews;
+        if (resolvedUrls.length > 0 && savedReport?._id) {
+          previewCacheRef.current.set(savedReport._id, resolvedUrls);
         }
 
         setActiveReport(savedReport);
-        setActivePreviewUrl(previewUrl || savedReport?.imageUrl || "");
+        setActivePreviewUrls(localPreviews.length > 0 ? localPreviews : persistedUrls);
+        setActivePreviewUrl(localPreviews[0] || persistedUrls[0] || "");
         setActiveTab("scanner");
 
         // Prepend newly saved report and sync full history quietly
@@ -157,40 +172,57 @@ export default function App() {
   );
 
   // Open an existing report from AuditHistory via GET /api/scan/:id (with instant fallback)
-  const handleSelectReport = useCallback(
-    async (reportSummary) => {
-      if (!reportSummary) return;
-      setErrorBanner(null);
+  const handleSelectReport = useCallback(async (reportSummary) => {
+    if (!reportSummary) return;
+    setErrorBanner(null);
 
-      const cachedPreview = reportSummary._id
-        ? previewCacheRef.current.get(reportSummary._id) || ""
-        : "";
+    const cachedPreviews = reportSummary._id
+      ? previewCacheRef.current.get(reportSummary._id) || []
+      : [];
 
-      setActiveReport(reportSummary);
-      setActivePreviewUrl(reportSummary.imageUrl || cachedPreview);
-      setActiveTab("scanner");
-      window.scrollTo({ top: 0, behavior: "smooth" });
+    const summaryUrls = reportSummary.imageUrls?.length
+      ? reportSummary.imageUrls
+      : reportSummary.imageUrl
+        ? [reportSummary.imageUrl]
+        : [];
 
-      if (reportSummary._id) {
-        try {
-          const freshReport = await fetchReportById(reportSummary._id);
-          if (freshReport) {
-            setActiveReport(freshReport);
-            setBackendStatus("online");
+    const resolvedUrls = summaryUrls.length > 0 ? summaryUrls : cachedPreviews;
+
+    setActiveReport(reportSummary);
+    setActivePreviewUrls(resolvedUrls);
+    setActivePreviewUrl(resolvedUrls[0] || "");
+    setActiveTab("scanner");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+
+    if (reportSummary._id) {
+      try {
+        const freshReport = await fetchReportById(reportSummary._id);
+        if (freshReport) {
+          setActiveReport(freshReport);
+          const freshUrls = freshReport.imageUrls?.length
+            ? freshReport.imageUrls
+            : freshReport.imageUrl
+              ? [freshReport.imageUrl]
+              : [];
+          if (freshUrls.length > 0) {
+            setActivePreviewUrls(freshUrls);
+            setActivePreviewUrl(freshUrls[0]);
           }
-        } catch {
-          // Keep the summary report already in memory if refresh fails silently.
+          setBackendStatus("online");
         }
+      } catch {
+        // Keep the summary report already in memory if refresh fails silently.
       }
-    },
-    []
-  );
+    }
+  }, []);
 
   const handleTabChange = useCallback((nextTab) => {
     setActiveTab(nextTab);
     if (nextTab !== "scanner") {
       // Clear open report when switching directly to History or Rulebook
       setActiveReport(null);
+      setActivePreviewUrl("");
+      setActivePreviewUrls([]);
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
@@ -198,6 +230,7 @@ export default function App() {
   const handleBackToScanner = useCallback(() => {
     setActiveReport(null);
     setActivePreviewUrl("");
+    setActivePreviewUrls([]);
     setActiveTab("scanner");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
@@ -311,6 +344,7 @@ export default function App() {
             <ComplianceReport
               report={activeReport}
               previewUrl={activePreviewUrl}
+              previewUrls={activePreviewUrls}
               onBackToScanner={handleBackToScanner}
               onOpenRulebook={() => handleTabChange("rulebook")}
             />

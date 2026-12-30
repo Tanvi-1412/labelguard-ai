@@ -37,9 +37,29 @@ const passedCheckSchema = new mongoose.Schema({
 
 const scanReportSchema = new mongoose.Schema(
   {
+
+    imageUrl: {
+      type: String,
+      default: null,
+    },
+
+    imageUrls: {
+     type: [String],
+     default: [],   // stores all uploaded sides (front, back, side)
+    },
+    imagePublicIds: { type: [String], default: [] },
+
     category: {
       type: String,
       default: "Packaged Food",
+    },
+    imageUrl: {
+      type: String,
+      default: null,
+    },
+    imagePublicId: {
+      type: String,
+      default: null,
     },
     extractedData: {
       product_name: {

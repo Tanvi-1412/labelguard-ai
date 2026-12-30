@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -28,6 +28,8 @@ const EXTRACTED_FIELD_META = [
   { key: "country_of_origin", label: "Country of Origin" },
   { key: "consumer_care", label: "Consumer Care Details" },
 ];
+
+const SIDE_LABELS = ["Front / Side 1", "Back / Side 2", "Side 3"];
 
 function formatDate(isoString) {
   if (!isoString) return "—";
@@ -60,16 +62,18 @@ function normalizeKey(value) {
 
 /**
  * 50/50 split-screen Compliance Report Inspector matching the gov-tech SaaS layout.
- * Includes print-friendly PDF export styling (window.print()).
+ * Supports multi-image label galleries (front/back/side) and print-friendly PDF export.
  */
 export default function ComplianceReport({
   report,
   previewUrl = "",
+  previewUrls = [],
   onBackToScanner,
   onOpenRulebook,
 }) {
   const [dataViewMode, setDataViewMode] = useState("structured"); // "structured" | "json"
   const [copiedJson, setCopiedJson] = useState(false);
+  const [activeImgIndex, setActiveImgIndex] = useState(0);
 
   const violations = useMemo(
     () => (Array.isArray(report?.violations) ? report.violations : []),
@@ -80,6 +84,23 @@ export default function ComplianceReport({
     [report]
   );
   const extractedData = report?.extractedData || {};
+
+  // Build unified image gallery supporting both new multi-image and legacy single-image scans
+  const images = useMemo(() => {
+    if (Array.isArray(report?.imageUrls) && report.imageUrls.length > 0) {
+      return report.imageUrls;
+    }
+    if (Array.isArray(previewUrls) && previewUrls.length > 0) {
+      return previewUrls;
+    }
+    const single = report?.imageUrl || previewUrl || "";
+    return single ? [single] : [];
+  }, [report, previewUrl, previewUrls]);
+
+  // Reset to first side when switching to a different report
+  useEffect(() => {
+    setActiveImgIndex(0);
+  }, [report?._id]);
 
   // First violation starts expanded by default; rest collapsed.
   const [expandedViolations, setExpandedViolations] = useState(() =>
@@ -93,7 +114,7 @@ export default function ComplianceReport({
   const score = Math.max(0, Math.min(100, Number(report?.score_percent ?? 0)));
   const productTitle = extractedData.product_name || "Unidentified Packaged Product";
   const shortId = report?._id ? `AUD-${String(report._id).slice(-6).toUpperCase()}` : "LIVE-AUDIT";
-  const displayImageUrl = report?.imageUrl || previewUrl || "";
+  const displayImageUrl = images[activeImgIndex] || images[0] || "";
 
   const violationFieldSet = useMemo(() => {
     const set = new Set();
@@ -144,7 +165,6 @@ export default function ComplianceReport({
   };
 
   const handleDownloadPdf = () => {
-    // Expand all sections briefly during print so exported PDF is complete.
     setIsPrinting(true);
     setTimeout(() => {
       window.print();
@@ -221,7 +241,7 @@ export default function ComplianceReport({
 
       {/* 50/50 Split-Screen Inspector Grid */}
       <div className="print-full-width grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* LEFT PANEL: Packaging Image Preview + Extracted Data / JSON View */}
+        {/* LEFT PANEL: Packaging Image Gallery + Extracted Data / JSON View */}
         <div className="space-y-5">
           {/* Packaging Image Card */}
           <div className="print-break-inside-avoid print-shadow-none overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
@@ -235,17 +255,49 @@ export default function ComplianceReport({
                 </p>
               </div>
               <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
-                7 Statutory Fields
+                {images.length > 1 ? `${images.length} Sides Merged` : "7 Statutory Fields"}
               </span>
             </div>
 
             {displayImageUrl ? (
-              <div className="flex max-h-[400px] min-h-[260px] items-center justify-center bg-slate-100/75 p-5">
-                <img
-                  src={displayImageUrl}
-                  alt={`Uploaded label for ${productTitle}`}
-                  className="max-h-[360px] w-auto rounded-lg object-contain shadow-sm"
-                />
+              <div>
+                <div className="relative flex max-h-[400px] min-h-[260px] items-center justify-center bg-slate-100/75 p-5">
+                  <img
+                    src={displayImageUrl}
+                    alt={`Uploaded label ${SIDE_LABELS[activeImgIndex] || `Side ${activeImgIndex + 1}`} for ${productTitle}`}
+                    className="max-h-[360px] w-auto rounded-lg object-contain shadow-sm"
+                  />
+                  {images.length > 1 && (
+                    <span className="no-print absolute left-3 top-3 rounded-full bg-slate-900/75 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-xs">
+                      {SIDE_LABELS[activeImgIndex] || `Side ${activeImgIndex + 1}`} ({activeImgIndex + 1}/{images.length})
+                    </span>
+                  )}
+                </div>
+
+                {/* Thumbnail Switcher for Multi-Image Scans */}
+                {images.length > 1 && (
+                  <div className="no-print flex items-center gap-2.5 border-t border-slate-100 bg-white px-5 py-3">
+                    {images.map((url, idx) => (
+                      <button
+                        key={`${url}-${idx}`}
+                        type="button"
+                        onClick={() => setActiveImgIndex(idx)}
+                        className={`relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border-2 transition focus:outline-none ${
+                          activeImgIndex === idx
+                            ? "border-indigo-600 ring-1 ring-indigo-200"
+                            : "border-slate-200 hover:border-slate-400"
+                        }`}
+                        title={SIDE_LABELS[idx] || `Side ${idx + 1}`}
+                      >
+                        <img
+                          src={url}
+                          alt={`Thumbnail ${idx + 1}`}
+                          className="h-full w-full object-cover"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="flex min-h-[200px] flex-col items-center justify-center bg-slate-50 px-6 py-10 text-center">

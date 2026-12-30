@@ -9,6 +9,9 @@ const RAW_BASE_URL =
 // Normalize trailing slash so endpoint concatenation stays consistent.
 export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, "");
 
+const API_BASE_URL =
+  import.meta.env.VITE_API_URL || "http://localhost:5000/api";
+
 /**
  * Custom error class carrying HTTP status and backend connectivity context.
  */
@@ -53,15 +56,25 @@ async function request(endpoint, options = {}) {
 }
 
 /**
- * Uploads a product packaging image and category to run OCR + RAG compliance audit.
+ * Uploads 1–3 product packaging images and a category to run OCR + RAG compliance audit.
  *
- * @param {File} file - Product label image file (JPG, PNG, or WebP).
+ * @param {File[] | File} files - Array of up to 3 product label image files (or a single File).
  * @param {string} category - Product category ("Packaged Food" | "Cosmetics" | "Electronics" | "General Retail").
  * @returns {Promise<object>} Saved ScanReport JSON document from MongoDB.
  */
-export async function scanLabel(file, category = "Packaged Food") {
+export async function scanLabel(files, category = "Packaged Food") {
+  const fileList = Array.isArray(files) ? files : [files];
+
+  if (fileList.length === 0 || !fileList[0]) {
+    throw new ApiError("Please select at least one label image to scan.", {
+      status: 400,
+    });
+  }
+
   const formData = new FormData();
-  formData.append("labelImage", file);
+  fileList.slice(0, 3).forEach((file) => {
+    formData.append("labelImage", file);
+  });
   formData.append("category", category);
 
   return request("/scan", {

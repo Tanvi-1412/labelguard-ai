@@ -4,34 +4,58 @@ import Groq from "groq-sdk";
 import { PineconeEmbeddings, PineconeStore } from "@langchain/pinecone";
 import { Pinecone } from "@pinecone-database/pinecone";
 import ScanReport from "../models/ScanReport.js";
+import { uploadImageBuffer } from "../config/cloudinary.js";
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage() });
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-// POST /api/scan
-router.post("/scan", upload.single("labelImage"), async (req, res) => {
+const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const LABEL_FIELDS = [
+  "product_name",
+  "mrp",
+  "net_quantity",
+  "mfg_or_import_date",
+  "manufacturer_address",
+  "country_of_origin",
+  "consumer_care",
+];
+
+// POST /api/scan (supports 1 to 3 images: front, back, side)
+router.post("/scan", upload.array("labelImage", 3), async (req, res) => {
   try {
-    if (!req.file) {
+    if (!req.files || req.files.length === 0) {
       return res.status(400).json({ error: "No image uploaded" });
     }
 
-    const category = req.body.category || "Packaged Food";
-    const base64Image = req.file.buffer.toString("base64");
-    const dataUrl = `data:${req.file.mimetype};base64,${base64Image}`;
+    // Validate all uploaded file types before calling external APIs
+    for (const file of req.files) {
+      if (!ALLOWED_TYPES.includes(file.mimetype)) {
+        return res.status(400).json({
+          error: `Unsupported image type: ${file.mimetype}. Please upload JPG, PNG, or WebP.`,
+        });
+      }
+    }
 
-    // STEP 1: Extract label fields from the image using Groq Vision (qwen/qwen3.8-27b)
-    const extractionCompletion = await groq.chat.completions.create({
-      model: "qwen/qwen3.8-27b",
-      temperature: 0,
-      response_format: { type: "json_object" },
-      messages: [
-        {
-          role: "user",
-          content: [
+    const category = req.body.category || "Packaged Food";
+
+    // STEP 1: Extract label fields from EACH image in parallel using Groq Vision
+    const perImageExtracted = await Promise.all(
+      req.files.map(async (file) => {
+        const base64Image = file.buffer.toString("base64");
+        const dataUrl = `data:${file.mimetype};base64,${base64Image}`;
+
+        const extractionCompletion = await groq.chat.completions.create({
+          model: "qwen/qwen3.8-27b",
+          temperature: 0,
+          response_format: { type: "json_object" },
+          messages: [
             {
-              type: "text",
-              text: `You are an OCR extraction engine for Indian packaged commodities.
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: `You are an OCR extraction engine for Indian packaged commodities.
 Extract the following fields from this product label image and return ONLY valid JSON:
 {
   "product_name": string | null,
@@ -42,22 +66,50 @@ Extract the following fields from this product label image and return ONLY valid
   "country_of_origin": string | null,
   "consumer_care": string | null
 }
-If a field is missing or unreadable, set it to null. Do not guess.`,
-            },
-            {
-              type: "image_url",
-              image_url: { url: dataUrl },
+If a field is missing, not visible on this side of the packet, or unreadable, set it to null. Do not guess.`,
+                },
+                {
+                  type: "image_url",
+                  image_url: { url: dataUrl },
+                },
+              ],
             },
           ],
-        },
-      ],
-    });
+        });
 
-    const extractedData = JSON.parse(
-      extractionCompletion.choices[0].message.content
+        return JSON.parse(
+          extractionCompletion.choices[0].message.content || "{}"
+        );
+      })
     );
 
-    // STEP 2: Retrieve relevant Legal Metrology Rules from Pinecone
+    // STEP 2: Merge extracted JSON from all sides (keeps the fullest non-empty value)
+    const extractedData = {};
+    for (const field of LABEL_FIELDS) {
+      let bestValue = null;
+
+      for (const sideData of perImageExtracted) {
+        const raw = sideData?.[field];
+        if (raw === null || raw === undefined) continue;
+
+        const value = String(raw).trim();
+        if (
+          !value ||
+          value.toLowerCase() === "null" ||
+          value.toLowerCase() === "n/a"
+        ) {
+          continue;
+        }
+
+        if (bestValue === null || value.length > bestValue.length) {
+          bestValue = value;
+        }
+      }
+
+      extractedData[field] = bestValue;
+    }
+
+    // STEP 3: Retrieve relevant Legal Metrology Rules from Pinecone
     const pinecone = new Pinecone({ apiKey: process.env.PINECONE_API_KEY });
     const pineconeIndex = pinecone.Index(process.env.PINECONE_INDEX_NAME);
 
@@ -73,7 +125,7 @@ If a field is missing or unreadable, set it to null. Do not guess.`,
     const relevantDocs = await vectorStore.similaritySearch(queryText, 5);
     const rulesContext = relevantDocs.map((d) => d.pageContent).join("\n\n");
 
-    // STEP 3: Compliance Audit using Groq (openai/gpt-oss-120b)
+    // STEP 4: Compliance Audit using Groq (openai/gpt-oss-120b)
     const auditCompletion = await groq.chat.completions.create({
       model: "openai/gpt-oss-120b",
       temperature: 0,
@@ -122,9 +174,21 @@ Return ONLY valid JSON matching this schema:
 
     const auditResult = JSON.parse(auditCompletion.choices[0].message.content);
 
-    // STEP 4: Save the audit report to MongoDB
+    // STEP 5: Upload all packaging label images to Cloudinary in parallel
+    const uploadedImages = await Promise.all(
+      req.files.map((file) => uploadImageBuffer(file.buffer))
+    );
+
+    const imageUrls = uploadedImages.map((img) => img.imageUrl);
+    const imagePublicIds = uploadedImages.map((img) => img.imagePublicId);
+
+    // STEP 6: Save the audit report (including Cloudinary image URLs) to MongoDB
     const savedReport = await ScanReport.create({
       category,
+      imageUrl: imageUrls[0], // primary thumbnail for Audit History & legacy UI
+      imagePublicId: imagePublicIds[0],
+      imageUrls,
+      imagePublicIds,
       extractedData,
       ...auditResult,
     });

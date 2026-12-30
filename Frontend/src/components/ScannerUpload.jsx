@@ -4,15 +4,20 @@ import {
   CheckCircle2,
   FileImage,
   Loader2,
+  Plus,
   Sparkles,
   Trash2,
   UploadCloud,
+  X,
 } from "lucide-react";
 import { SAMPLE_LABELS, generateSampleLabelFile } from "../utils/sampleLabels";
 
 const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const ACCEPTED_EXT_REGEX = /\.(jpe?g|png|webp)$/i;
 const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_IMAGES = 3;
+
+const SIDE_LABELS = ["Front / Side 1", "Back / Side 2", "Side 3"];
 
 const CATEGORIES = [
   {
@@ -40,8 +45,8 @@ function formatBytes(bytes) {
 }
 
 /**
- * Drag-and-drop packaging label uploader with category selector,
- * live preview, sample label generator, and Groq Vision + Pinecone RAG loading state.
+ * Multi-image drag-and-drop packaging label uploader (up to 3 sides: front, back, side)
+ * with category selector, live preview gallery, sample label generator, and loading state.
  */
 export default function ScannerUpload({
   onScanSubmit,
@@ -49,73 +54,139 @@ export default function ScannerUpload({
   onValidationError,
 }) {
   const inputRef = useRef(null);
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [previewUrl, setPreviewUrl] = useState("");
-  const [isObjectUrl, setIsObjectUrl] = useState(false);
+  const itemsRef = useRef([]);
+
+  // Array of { id, file, previewUrl, isObjectUrl }
+  const [selectedItems, setSelectedItems] = useState([]);
+  const [activeIndex, setActiveIndex] = useState(0);
   const [category, setCategory] = useState("Packaged Food");
   const [isDragging, setIsDragging] = useState(false);
   const [localError, setLocalError] = useState("");
   const [activeSampleId, setActiveSampleId] = useState(null);
   const [loadingSampleId, setLoadingSampleId] = useState(null);
 
-  // Revoke object URLs when replaced or unmounted to avoid memory leaks.
+  // Keep ref in sync so unmount cleanup revokes all active object URLs.
+  useEffect(() => {
+    itemsRef.current = selectedItems;
+  }, [selectedItems]);
+
   useEffect(() => {
     return () => {
-      if (isObjectUrl && previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
+      itemsRef.current.forEach((item) => {
+        if (item.isObjectUrl && item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      });
     };
-  }, [isObjectUrl, previewUrl]);
+  }, []);
 
-  const clearSelection = useCallback(() => {
-    if (isObjectUrl && previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-    }
-    setSelectedFile(null);
-    setPreviewUrl("");
-    setIsObjectUrl(false);
+  const clearAll = useCallback(() => {
+    setSelectedItems((prev) => {
+      prev.forEach((item) => {
+        if (item.isObjectUrl && item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      });
+      return [];
+    });
+    setActiveIndex(0);
     setActiveSampleId(null);
     setLocalError("");
     if (inputRef.current) {
       inputRef.current.value = "";
     }
-  }, [isObjectUrl, previewUrl]);
+  }, []);
 
-  const validateAndAttachFile = useCallback(
-    (file) => {
-      if (!file) return;
-      const validType =
-        ACCEPTED_TYPES.includes(file.type) || ACCEPTED_EXT_REGEX.test(file.name);
+  const removeItemAt = useCallback((indexToRemove) => {
+    setSelectedItems((prev) => {
+      const target = prev[indexToRemove];
+      if (target?.isObjectUrl && target.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      const next = prev.filter((_, idx) => idx !== indexToRemove);
+      setActiveIndex((curr) => {
+        if (next.length === 0) return 0;
+        if (curr >= next.length) return next.length - 1;
+        if (curr > indexToRemove) return curr - 1;
+        return curr;
+      });
+      return next;
+    });
+    setActiveSampleId(null);
+    setLocalError("");
+    if (inputRef.current) {
+      inputRef.current.value = "";
+    }
+  }, []);
 
-      if (!validType) {
-        const msg =
-          "Unsupported file format. Please upload a JPG, PNG, or WebP product label image.";
+  const validateAndAppendFiles = useCallback(
+    (fileList) => {
+      const incoming = Array.from(fileList || []);
+      if (incoming.length === 0) return;
+
+      const remainingSlots = MAX_IMAGES - itemsRef.current.length;
+      if (remainingSlots <= 0) {
+        const msg = `You can upload up to ${MAX_IMAGES} label images per scan.`;
         setLocalError(msg);
         onValidationError?.(msg);
         return;
       }
 
-      if (file.size > MAX_FILE_SIZE_BYTES) {
-        const msg = `Image exceeds the 15 MB limit (${formatBytes(
-          file.size
-        )}). Please compress the image and try again.`;
-        setLocalError(msg);
-        onValidationError?.(msg);
-        return;
+      const validItems = [];
+      let errorMsg = "";
+
+      for (const file of incoming) {
+        const validType =
+          ACCEPTED_TYPES.includes(file.type) ||
+          ACCEPTED_EXT_REGEX.test(file.name);
+
+        if (!validType) {
+          errorMsg =
+            "Unsupported file format. Please upload JPG, PNG, or WebP images.";
+          continue;
+        }
+
+        if (file.size > MAX_FILE_SIZE_BYTES) {
+          errorMsg = `Image "${file.name}" exceeds the 15 MB limit (${formatBytes(
+            file.size
+          )}).`;
+          continue;
+        }
+
+        if (validItems.length >= remainingSlots) {
+          errorMsg = `Maximum ${MAX_IMAGES} images allowed per scan. Extra files were skipped.`;
+          break;
+        }
+
+        validItems.push({
+          id: `${file.name}-${file.size}-${Date.now()}-${Math.random()}`,
+          file,
+          previewUrl: URL.createObjectURL(file),
+          isObjectUrl: true,
+        });
       }
 
-      if (isObjectUrl && previewUrl) {
-        URL.revokeObjectURL(previewUrl);
+      if (errorMsg) {
+        setLocalError(errorMsg);
+        onValidationError?.(errorMsg);
+      } else {
+        setLocalError("");
       }
 
-      const nextUrl = URL.createObjectURL(file);
-      setSelectedFile(file);
-      setPreviewUrl(nextUrl);
-      setIsObjectUrl(true);
-      setActiveSampleId(null);
-      setLocalError("");
+      if (validItems.length > 0) {
+        setSelectedItems((prev) => {
+          const next = [...prev, ...validItems];
+          setActiveIndex(next.length - 1);
+          return next;
+        });
+        setActiveSampleId(null);
+      }
+
+      if (inputRef.current) {
+        inputRef.current.value = "";
+      }
     },
-    [isObjectUrl, previewUrl, onValidationError]
+    [onValidationError]
   );
 
   const handleDrop = (event) => {
@@ -124,8 +195,7 @@ export default function ScannerUpload({
     setIsDragging(false);
     if (isScanning) return;
 
-    const file = event.dataTransfer?.files?.[0];
-    validateAndAttachFile(file);
+    validateAndAppendFiles(event.dataTransfer?.files);
   };
 
   const handleDragOver = (event) => {
@@ -143,8 +213,7 @@ export default function ScannerUpload({
   };
 
   const handleFileInputChange = (event) => {
-    const file = event.target.files?.[0];
-    validateAndAttachFile(file);
+    validateAndAppendFiles(event.target.files);
   };
 
   const handleLoadSample = async (sample) => {
@@ -154,16 +223,28 @@ export default function ScannerUpload({
     try {
       const { file, previewUrl: samplePreview } =
         await generateSampleLabelFile(sample);
-      if (isObjectUrl && previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
-      setSelectedFile(file);
-      setPreviewUrl(samplePreview);
-      setIsObjectUrl(false);
+
+      setSelectedItems((prev) => {
+        prev.forEach((item) => {
+          if (item.isObjectUrl && item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        });
+        return [
+          {
+            id: `sample-${sample.id}-${Date.now()}`,
+            file,
+            previewUrl: samplePreview,
+            isObjectUrl: false,
+          },
+        ];
+      });
+      setActiveIndex(0);
       setCategory(sample.category);
       setActiveSampleId(sample.id);
     } catch {
-      const msg = "Could not generate sample label image. Please upload a file directly.";
+      const msg =
+        "Could not generate sample label image. Please upload a file directly.";
       setLocalError(msg);
       onValidationError?.(msg);
     } finally {
@@ -173,16 +254,29 @@ export default function ScannerUpload({
 
   const handleSubmit = (event) => {
     event.preventDefault();
-    if (!selectedFile) {
-      setLocalError("Please upload a packaging label image or pick a sample below.");
+    if (selectedItems.length === 0) {
+      setLocalError(
+        "Please upload at least one packaging label image or pick a sample below."
+      );
       return;
     }
     setLocalError("");
-    onScanSubmit?.({ file: selectedFile, category, previewUrl });
+    const files = selectedItems.map((item) => item.file);
+    const previewUrls = selectedItems.map((item) => item.previewUrl);
+
+    onScanSubmit?.({
+      files,
+      file: files[0], // backward compatibility
+      category,
+      previewUrls,
+      previewUrl: previewUrls[0], // backward compatibility
+    });
   };
 
+  const activeItem = selectedItems[activeIndex] || selectedItems[0] || null;
   const currentCategoryHint =
     CATEGORIES.find((c) => c.value === category)?.hint || "";
+  const canAddMore = selectedItems.length < MAX_IMAGES;
 
   return (
     <div className="space-y-6">
@@ -197,8 +291,8 @@ export default function ScannerUpload({
                 </h1>
               </div>
               <p className="mt-1 text-sm text-slate-500">
-                Upload a front or back packaging image to verify statutory declarations against
-                Legal Metrology (Packaged Commodities) Rules, 2011.
+                Upload up to 3 sides (front, back, side) of the same product to verify
+                statutory declarations against Legal Metrology (Packaged Commodities) Rules, 2011.
               </p>
             </div>
           </div>
@@ -217,19 +311,20 @@ export default function ScannerUpload({
           )}
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Left: Drag & Drop Upload Zone / Preview */}
+            {/* Left: Drag & Drop Upload Zone / Multi-Image Preview */}
             <div className="lg:col-span-7">
               <input
                 ref={inputRef}
                 type="file"
                 accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                multiple
                 onChange={handleFileInputChange}
                 className="sr-only"
                 id="label-file-input"
                 disabled={isScanning}
               />
 
-              {!previewUrl ? (
+              {selectedItems.length === 0 ? (
                 <div
                   role="button"
                   tabIndex={0}
@@ -259,53 +354,120 @@ export default function ScannerUpload({
                     <UploadCloud className="h-7 w-7" aria-hidden="true" />
                   </div>
                   <p className="text-base font-semibold text-slate-900">
-                    Drag and drop product packaging label image
+                    Drag and drop up to 3 packaging label images
                   </p>
                   <p className="mt-1.5 max-w-sm text-sm text-slate-500">
-                    Supports JPG, PNG, or WebP up to 15 MB. Ensure MRP, Net Qty, and Consumer Care
-                    text are clearly legible.
+                    Upload front &amp; back sides together (JPG, PNG, or WebP, max 15 MB each).
+                    All extracted fields are merged automatically.
                   </p>
                   <span className="mt-5 inline-flex items-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-xs transition hover:border-indigo-400 hover:text-indigo-600">
                     Browse Files
                   </span>
                 </div>
               ) : (
-                <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
-                  {/* Live Image Preview */}
-                  <div className="relative flex max-h-[340px] min-h-[250px] items-center justify-center bg-slate-100/80 p-4">
-                    <img
-                      src={previewUrl}
-                      alt="Selected product packaging label preview"
-                      className="max-h-[308px] w-auto rounded-lg object-contain shadow-sm"
-                    />
+                <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
+                  {/* Main Preview */}
+                  <div
+                    onDrop={handleDrop}
+                    onDragOver={handleDragOver}
+                    onDragLeave={handleDragLeave}
+                    className={`relative flex max-h-[320px] min-h-[240px] items-center justify-center p-4 transition ${
+                      isDragging ? "bg-indigo-50/80" : "bg-slate-100/80"
+                    }`}
+                  >
+                    {activeItem && (
+                      <img
+                        src={activeItem.previewUrl}
+                        alt={`Selected product packaging label ${
+                          SIDE_LABELS[activeIndex] || `Side ${activeIndex + 1}`
+                        }`}
+                        className="max-h-[288px] w-auto rounded-lg object-contain shadow-sm"
+                      />
+                    )}
+
+                    <span className="absolute left-3 top-3 rounded-full bg-slate-900/75 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-xs">
+                      {SIDE_LABELS[activeIndex] || `Side ${activeIndex + 1}`} &bull;{" "}
+                      {selectedItems.length}/{MAX_IMAGES}
+                    </span>
 
                     {isScanning && (
                       <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/65 px-6 text-center text-white backdrop-blur-[2px]">
                         <Loader2 className="h-9 w-9 animate-spin text-indigo-300" />
                         <p className="mt-3 text-base font-semibold">
-                          Analyzing ...
+                          Analyzing {selectedItems.length}{" "}
+                          {selectedItems.length === 1 ? "image" : "images"}...
                         </p>
                         <p className="mt-1 max-w-xs text-xs text-slate-200">
-                          Extracting statutory fields via Vision OCR, retrieving relevant Legal
+                          Extracting fields via Vision OCR, merging sides, retrieving Legal
                           Metrology rules, and running compliance checks.
                         </p>
                       </div>
                     )}
                   </div>
 
+                  {/* Thumbnail Strip for Front / Back / Side */}
+                  <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-200 bg-white px-4 py-3">
+                    {selectedItems.map((item, idx) => (
+                      <div
+                        key={item.id}
+                        className={`group relative h-16 w-16 shrink-0 overflow-hidden rounded-lg border-2 transition ${
+                          idx === activeIndex
+                            ? "border-indigo-600 ring-1 ring-indigo-200"
+                            : "border-slate-200 hover:border-slate-400"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActiveIndex(idx)}
+                          className="h-full w-full focus:outline-none"
+                          title={SIDE_LABELS[idx] || `Side ${idx + 1}`}
+                        >
+                          <img
+                            src={item.previewUrl}
+                            alt={`Thumbnail ${idx + 1}`}
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeItemAt(idx)}
+                          disabled={isScanning}
+                          aria-label={`Remove side ${idx + 1}`}
+                          className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900/75 text-white transition hover:bg-rose-600 disabled:opacity-50"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+
+                    {canAddMore && (
+                      <button
+                        type="button"
+                        onClick={() => inputRef.current?.click()}
+                        disabled={isScanning}
+                        className="flex h-16 w-20 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border-2 border-dashed border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-400 hover:bg-indigo-50/40 hover:text-indigo-600 disabled:opacity-50"
+                      >
+                        <Plus className="h-4 w-4" />
+                        <span>Add Side</span>
+                      </button>
+                    )}
+                  </div>
+
                   {/* Attached File Metadata Strip */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/60 px-4 py-2.5">
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
                         <FileImage className="h-4 w-4" aria-hidden="true" />
                       </span>
                       <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-slate-900">
-                          {selectedFile?.name}
+                        <p className="truncate text-xs font-semibold text-slate-900">
+                          {activeItem?.file?.name}
                         </p>
-                        <p className="text-xs text-slate-500">
-                          {formatBytes(selectedFile?.size)} &bull;{" "}
-                          {activeSampleId ? "Demo Sample Label" : "Ready for inspection"}
+                        <p className="text-[11px] text-slate-500">
+                          {formatBytes(activeItem?.file?.size)} &bull;{" "}
+                          {activeSampleId
+                            ? "Demo Sample Label"
+                            : `${selectedItems.length} of ${MAX_IMAGES} sides attached`}
                         </p>
                       </div>
                     </div>
@@ -317,18 +479,10 @@ export default function ScannerUpload({
                       </span>
                       <button
                         type="button"
-                        onClick={() => inputRef.current?.click()}
+                        onClick={clearAll}
                         disabled={isScanning}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
-                      >
-                        Replace
-                      </button>
-                      <button
-                        type="button"
-                        onClick={clearSelection}
-                        disabled={isScanning}
-                        className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
-                        aria-label="Remove selected image"
+                        className="inline-flex items-center gap-1 rounded-lg p-1.5 text-xs font-medium text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+                        aria-label="Clear all selected images"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
@@ -376,7 +530,7 @@ export default function ScannerUpload({
                       </span>
                       <span>
                         <strong className="font-semibold text-slate-800">Groq Vision OCR</strong>{" "}
-                        extracts 7 statutory label declarations from the packaging.
+                        extracts and merges 7 statutory fields across all uploaded sides.
                       </span>
                     </li>
                     <li className="flex items-start gap-2.5">
@@ -404,7 +558,7 @@ export default function ScannerUpload({
               <div className="space-y-3">
                 <button
                   type="submit"
-                  disabled={!selectedFile || isScanning}
+                  disabled={selectedItems.length === 0 || isScanning}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-200 transition hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:bg-slate-300 disabled:shadow-none"
                 >
                   {isScanning ? (
@@ -415,7 +569,10 @@ export default function ScannerUpload({
                   ) : (
                     <>
                       <Sparkles className="h-4 w-4" aria-hidden="true" />
-                      <span>Scan Item</span>
+                      <span>
+                        Scan Item
+                        {selectedItems.length > 1 ? ` (${selectedItems.length} sides)` : ""}
+                      </span>
                     </>
                   )}
                 </button>
