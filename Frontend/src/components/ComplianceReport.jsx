@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -96,11 +96,6 @@ export default function ComplianceReport({
     const single = report?.imageUrl || previewUrl || "";
     return single ? [single] : [];
   }, [report, previewUrl, previewUrls]);
-
-  // Reset to first side when switching to a different report
-  useEffect(() => {
-    setActiveImgIndex(0);
-  }, [report?._id]);
 
   // First violation starts expanded by default; rest collapsed.
   const [expandedViolations, setExpandedViolations] = useState(() =>

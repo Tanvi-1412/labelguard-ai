@@ -154,7 +154,7 @@ export default function KpiStrip({
       label: "Offline",
       dotClass: "bg-rose-500",
       pillClass: "bg-rose-50 text-rose-700 border-rose-200",
-      subtitle: "Start backend on port 5000",
+      subtitle: "Backend API unreachable",
     },
   }[backendStatus] || {
     label: "Online",

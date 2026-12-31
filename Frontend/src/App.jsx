@@ -342,6 +342,7 @@ export default function App() {
         {activeTab === "scanner" &&
           (activeReport ? (
             <ComplianceReport
+              key={activeReport._id || activeReport.createdAt || "active"}
               report={activeReport}
               previewUrl={activePreviewUrl}
               previewUrls={activePreviewUrls}

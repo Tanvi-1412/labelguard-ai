@@ -9,9 +9,6 @@ const RAW_BASE_URL =
 // Normalize trailing slash so endpoint concatenation stays consistent.
 export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, "");
 
-// const API_BASE_URL =
-//   import.meta.env.VITE_API_URL || "http://localhost:5000/api";
-
 /**
  * Custom error class carrying HTTP status and backend connectivity context.
  */
@@ -35,7 +32,7 @@ async function request(endpoint, options = {}) {
     response = await fetch(url, options);
   } catch {
     throw new ApiError(
-      `Unable to reach the LabelGuard AI backend at ${API_BASE_URL}. Please ensure the Express server is running on port 5000.`,
+      `Unable to reach the LabelGuard AI backend at ${API_BASE_URL}. Please ensure the backend server is running and reachable.`,
       { isNetworkError: true }
     );
   }

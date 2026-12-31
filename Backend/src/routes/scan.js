@@ -7,10 +7,19 @@ import ScanReport from "../models/ScanReport.js";
 import { uploadImageBuffer } from "../config/cloudinary.js";
 
 const router = express.Router();
-const upload = multer({ storage: multer.memoryStorage() });
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
 const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_FILES = 3;
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_FILE_SIZE_BYTES,
+    files: MAX_FILES,
+  },
+});
+
 const LABEL_FIELDS = [
   "product_name",
   "mrp",
@@ -21,8 +30,138 @@ const LABEL_FIELDS = [
   "consumer_care",
 ];
 
+let groqClient = null;
+let vectorStorePromise = null;
+
+/**
+ * Lazily initializes the Groq SDK client so ESM import order never causes
+ * missing credentials before dotenv loads.
+ */
+function getGroqClient() {
+  if (groqClient) return groqClient;
+
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) {
+    throw new Error("Missing GROQ_API_KEY in environment.");
+  }
+
+  groqClient = new Groq({ apiKey });
+  return groqClient;
+}
+
+/**
+ * Lazily initializes and caches the Pinecone vector store connection.
+ */
+function getVectorStore() {
+  if (vectorStorePromise) return vectorStorePromise;
+
+  const apiKey = process.env.PINECONE_API_KEY;
+  const indexName = process.env.PINECONE_INDEX_NAME || process.env.PINECONE_INDEX;
+
+  if (!apiKey || !indexName) {
+    throw new Error(
+      "Missing Pinecone configuration in environment (PINECONE_API_KEY, PINECONE_INDEX_NAME)."
+    );
+  }
+
+  vectorStorePromise = (async () => {
+    const pinecone = new Pinecone({ apiKey });
+    const pineconeIndex = pinecone.Index(indexName);
+    const embeddings = new PineconeEmbeddings({
+      model: "multilingual-e5-large",
+    });
+
+    return PineconeStore.fromExistingIndex(embeddings, {
+      pineconeIndex,
+    });
+  })().catch((err) => {
+    vectorStorePromise = null;
+    throw err;
+  });
+
+  return vectorStorePromise;
+}
+
+/**
+ * Parses JSON returned by an LLM, tolerating optional markdown code fences.
+ */
+function parseJsonSafely(rawText) {
+  if (!rawText || typeof rawText !== "string") {
+    throw new Error("AI model returned an empty response.");
+  }
+
+  const trimmed = rawText.trim();
+  const withoutFences = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+
+  return JSON.parse(withoutFences);
+}
+
+/**
+ * Normalizes LLM audit output so it always satisfies the ScanReport Mongoose schema.
+ */
+function normalizeAuditResult(raw) {
+  const violations = Array.isArray(raw?.violations)
+    ? raw.violations
+        .filter((v) => v && typeof v === "object")
+        .map((v) => ({
+          field: String(v.field || "statutory_field").trim(),
+          extracted_value:
+            v.extracted_value === null || v.extracted_value === undefined
+              ? null
+              : String(v.extracted_value).trim() || null,
+          rule_cited: String(
+            v.rule_cited || "Legal Metrology (Packaged Commodities) Rules, 2011"
+          ).trim(),
+          explanation: String(
+            v.explanation || "Declaration does not satisfy mandatory requirements."
+          ).trim(),
+          required_action: String(
+            v.required_action || "Update the packaging label to comply with LM (PC) Rules, 2011."
+          ).trim(),
+        }))
+    : [];
+
+  const passed_checks = Array.isArray(raw?.passed_checks)
+    ? raw.passed_checks
+        .filter((p) => p && typeof p === "object")
+        .map((p) => ({
+          field: String(p.field || "statutory_field").trim(),
+          extracted_value:
+            p.extracted_value === null || p.extracted_value === undefined
+              ? null
+              : String(p.extracted_value).trim() || null,
+          rule_cited: String(
+            p.rule_cited || "Legal Metrology (Packaged Commodities) Rules, 2011"
+          ).trim(),
+        }))
+    : [];
+
+  const rawStatus = String(raw?.overall_status || "").trim().toUpperCase();
+  const overall_status =
+    rawStatus === "COMPLIANT" && violations.length === 0
+      ? "COMPLIANT"
+      : "NON-COMPLIANT";
+
+  const parsedScore = Number(raw?.score_percent);
+  const totalChecks = violations.length + passed_checks.length;
+  const fallbackScore =
+    totalChecks > 0 ? Math.round((passed_checks.length / totalChecks) * 100) : 0;
+  const score_percent = Number.isFinite(parsedScore)
+    ? Math.max(0, Math.min(100, Math.round(parsedScore)))
+    : fallbackScore;
+
+  return {
+    overall_status,
+    score_percent,
+    violations,
+    passed_checks,
+  };
+}
+
 // POST /api/scan (supports 1 to 3 images: front, back, side)
-router.post("/scan", upload.array("labelImage", 3), async (req, res) => {
+router.post("/scan", upload.array("labelImage", MAX_FILES), async (req, res) => {
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({ error: "No image uploaded" });
@@ -38,6 +177,7 @@ router.post("/scan", upload.array("labelImage", 3), async (req, res) => {
     }
 
     const category = req.body.category || "Packaged Food";
+    const groq = getGroqClient();
 
     // STEP 1: Extract label fields from EACH image in parallel using Groq Vision
     const perImageExtracted = await Promise.all(
@@ -77,8 +217,8 @@ If a field is missing, not visible on this side of the packet, or unreadable, se
           ],
         });
 
-        return JSON.parse(
-          extractionCompletion.choices[0].message.content || "{}"
+        return parseJsonSafely(
+          extractionCompletion.choices[0]?.message?.content || "{}"
         );
       })
     );
@@ -110,17 +250,7 @@ If a field is missing, not visible on this side of the packet, or unreadable, se
     }
 
     // STEP 3: Retrieve relevant Legal Metrology Rules from Pinecone
-    const pinecone = new Pinecone({ apiKey: process.env.PINECONE_API_KEY });
-    const pineconeIndex = pinecone.Index(process.env.PINECONE_INDEX_NAME);
-
-    const embeddings = new PineconeEmbeddings({
-      model: "multilingual-e5-large",
-    });
-
-    const vectorStore = await PineconeStore.fromExistingIndex(embeddings, {
-      pineconeIndex,
-    });
-
+    const vectorStore = await getVectorStore();
     const queryText = `Mandatory declarations, net quantity units, MRP, consumer care, country of origin, and manufacturing date rules for ${category}`;
     const relevantDocs = await vectorStore.similaritySearch(queryText, 5);
     const rulesContext = relevantDocs.map((d) => d.pageContent).join("\n\n");
@@ -172,7 +302,10 @@ Return ONLY valid JSON matching this schema:
       ],
     });
 
-    const auditResult = JSON.parse(auditCompletion.choices[0].message.content);
+    const parsedAudit = parseJsonSafely(
+      auditCompletion.choices[0]?.message?.content
+    );
+    const auditResult = normalizeAuditResult(parsedAudit);
 
     // STEP 5: Upload all packaging label images to Cloudinary in parallel
     const uploadedImages = await Promise.all(
